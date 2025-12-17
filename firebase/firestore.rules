@@ -2,19 +2,143 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function userDoc(uid) {
+      return get(/databases/$(database)/documents/users/$(uid));
+    }
+
     function isAdmin() {
-      return request.auth != null && request.auth.token.admin == true;
+      return isSignedIn() && userDoc(request.auth.uid).data.role == "admin";
     }
 
-    match /users/{userId} {
-      allow read: if request.auth != null && (request.auth.uid == userId || isAdmin());
-      allow write: if isAdmin();
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
     }
 
-    // Exemples génériques : lecture pour users authentifiés, écriture pour admin
-    match /{collection}/{doc} {
-      allow read: if request.auth != null;
-      allow write: if isAdmin();
+    // USERS
+    match /users/{uid} {
+      allow read: if isOwner(uid) || isAdmin();
+      allow create: if isSignedIn() && request.auth.uid == uid;
+      allow update: if isAdmin() || (isOwner(uid) &&
+        !(request.resource.data.keys().hasAny(['role','status','createdAt'])));
+      allow delete: if isAdmin();
     }
-  }
-}
+
+    // VERIFICATIONS
+    match /verifications/{id} {
+      allow read: if isAdmin() || (isSignedIn() && resource.data.uid == request.auth.uid);
+      allow create: if isSignedIn() && request.resource.data.uid == request.auth.uid;
+      allow update: if isAdmin();
+      allow delete: if isAdmin();
+    }
+
+    // SHOPS
+    match /shops/{shopId} {
+      allow read: if true;
+
+      rules_version = '2';
+      service cloud.firestore {
+        match /databases/{database}/documents {
+
+          // helpers
+          function isSignedIn() {
+            return request.auth != null;
+          }
+
+          function getUserRole(uid) {
+            return get(/databases/$(database)/documents/users/$(uid)).data.role;
+          }
+
+          function isAdmin() {
+            return isSignedIn() && getUserRole(request.auth.uid) == 'admin';
+          }
+
+          // USERS: owner or admin
+          match /users/{uid} {
+            allow read: if isAdmin() || (isSignedIn() && request.auth.uid == uid);
+            allow create: if isSignedIn() && request.auth.uid == uid;
+            allow update: if isAdmin() || (isSignedIn() && request.auth.uid == uid &&
+              // clients cannot change role/status/createdAt
+              !(request.resource.data.keys().hasAny(['role','status','createdAt'])));
+            allow delete: if isAdmin();
+          }
+
+          // VERIFICATIONS: owner can create, admin can update
+          match /verifications/{id} {
+            allow read: if isAdmin() || (isSignedIn() && resource.data.uid == request.auth.uid);
+            allow create: if isSignedIn() && request.resource.data.uid == request.auth.uid;
+            allow update: if isAdmin();
+            allow delete: if isAdmin();
+          }
+
+          // SHOPS: public read, owner/admin manage
+          match /shops/{shopId} {
+            allow read: if true;
+            allow create: if isSignedIn();
+            allow update, delete: if isAdmin() || (isSignedIn() && resource.data.ownerUid == request.auth.uid);
+          }
+
+          // PRODUCTS: public read, owner/admin manage
+          match /products/{productId} {
+            allow read: if true;
+            allow create: if isSignedIn();
+            allow update, delete: if isAdmin() || (isSignedIn() && resource.data.ownerUid == request.auth.uid);
+          }
+
+          // ORDERS: creation by authenticated client only; reads allowed to related parties; updates restricted
+          match /orders/{orderId} {
+            allow create: if isSignedIn() && request.resource.data.clientId == request.auth.uid;
+
+            allow read: if isAdmin() || (
+              isSignedIn() && (
+                resource.data.clientId == request.auth.uid || resource.data.courierId == request.auth.uid || getUserRole(request.auth.uid) == 'merchant' && resource.data.shopId == get(/databases/$(database)/documents/shops/$(resource.data.shopId)).data.ownerUid
+              )
+            );
+
+            // Clients may update non-protected fields of their own order (not status, timeline, courierId)
+            allow update: if isAdmin() || (
+              isSignedIn() && (
+                // client partial update
+                (resource.data.clientId == request.auth.uid && !(request.resource.data.keys().hasAny(['status','timeline','courierId','paymentIntentId']))) ||
+                // courier can append location points via subcollection only (see below)
+                false
+              )
+            );
+
+            allow delete: if isAdmin();
+
+            // Subcollection: orderLocations writable by assigned courier only
+            match /orderLocations/{locId} {
+              allow create: if isSignedIn() && get(/databases/$(database)/documents/orders/$(orderId)).data.courierId == request.auth.uid &&
+                // only when order in transit
+                get(/databases/$(database)/documents/orders/$(orderId)).data.status in ['accepted','pickup','en_route'];
+              allow read: if isSignedIn() && (
+                get(/databases/$(database)/documents/orders/$(orderId)).data.clientId == request.auth.uid || get(/databases/$(database)/documents/orders/$(orderId)).data.courierId == request.auth.uid || isAdmin()
+              );
+              allow update, delete: if false;
+            }
+          }
+
+          // jobQueue: only admin or functions via Admin SDK should write; client writes denied
+          match /jobQueue/{jobId} {
+            allow read: if isAdmin();
+            allow create: if false;
+            allow update, delete: if isAdmin();
+          }
+
+          // auditLogs: append-only, create allowed by admin/system, no updates or deletes
+          match /auditLogs/{id} {
+            allow create: if isAdmin();
+            allow read: if isAdmin();
+            allow update, delete: if false;
+          }
+
+          // Generic: signed-in users can read other collections by default
+          match /{document=**} {
+            allow read: if isSignedIn();
+          }
+        }
+      }

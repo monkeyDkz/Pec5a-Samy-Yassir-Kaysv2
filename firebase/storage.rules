@@ -1,6 +1,35 @@
 rules_version = '2';
 service firebase.storage {
   match /b/{bucket}/o {
+    // Public product images
+    match /products/{productId}/{allPaths=**} {
+      allow read: if true;
+      allow write: if request.auth != null && request.auth.uid == resource.metadata.ownerUid;
+    }
+
+    // Private user verification documents (IDs, licenses)
+    match /ids/{userId}/{allPaths=**} {
+      allow read, write: if request.auth != null && request.auth.uid == userId;
+    }
+
+    // Invoices - only accessible by admins or the owning user
+    match /invoices/{invoiceId} {
+      allow read: if request.auth != null && (
+        get(/databases/$(default)/documents/invoices/$(invoiceId)).data.clientId == request.auth.uid ||
+        get(/databases/$(default)/documents/users/$(request.auth.uid)).data.role == 'admin'
+      );
+      allow write: if request.auth != null && get(/databases/$(default)/documents/users/$(request.auth.uid)).data.role == 'admin';
+    }
+
+    // Default deny
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
     // Dossier verifications privé par utilisateur
     match /verifications/{userId}/{allPaths=**} {
       allow read, write: if request.auth != null && (request.auth.uid == userId || request.auth.token.admin == true);
